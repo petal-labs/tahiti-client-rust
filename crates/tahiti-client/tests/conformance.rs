@@ -44,7 +44,10 @@ async fn call(client: &Client, operation: &str, input: &Value) -> Result<Value, 
         }
         "exec" => {
             let exec: ExecRequest = typed(request)?;
-            client.exec(lease, &exec).await.map(|()| Value::Null)
+            client
+                .exec(lease, &exec)
+                .await
+                .map(|value| value.map_or(Value::Null, |result| json(&result)))
         }
         "read_file" => {
             let read: FileReadRequest = typed(request)?;

@@ -136,7 +136,7 @@ async fn observed(client: &Client, claim: &SandboxClaim) -> (String, String, Str
     let mut started = false;
     for _attempt in 0..60 {
         match client.exec(&claim.lease_id, &probe).await {
-            Ok(()) => {
+            Ok(_) => {
                 started = true;
                 break;
             }

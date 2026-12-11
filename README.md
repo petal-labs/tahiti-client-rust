@@ -4,11 +4,10 @@ Official versioned Rust protocol client (`tahiti-client`) and protocol models
 (`tahiti-protocol`) for the [Tahiti](https://github.com/petal-labs/tahiti)
 agent sandbox.
 
-## Provenance
+## Protocol Version
 
-Extracted from `petal-labs/tahiti` at commit `0562492d61a921fb3810b6c784de6890c354334f` (`0562492`, protocol `v1.8.0`).
-`protocol/openapi.yaml` and `protocol/fixtures/` are synced from `petal-labs/tahiti`
-for standalone conformance testing.
+- **Protocol version:** `1.9.0` (synced from `petal-labs/tahiti`, including bounded `ExecResult` on `execSandbox` with v1.6–1.8 `202 Accepted` compatibility).
+- Extracted from `petal-labs/tahiti` at `0562492`. `protocol/openapi.yaml` and `protocol/fixtures/` are synced from `petal-labs/tahiti` for standalone conformance testing.
 
 ## Verification
 

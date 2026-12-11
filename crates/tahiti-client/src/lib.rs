@@ -20,10 +20,10 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use tahiti_protocol::{
-    DirectoryCreateRequest, DirectoryCreateResult, ExecRequest, FileListRequest, FileListing,
-    FileReadRequest, FileReadResult, FileWriteRequest, FileWriteResult, Lease, LeaseRenewRequest,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, SandboxClaim, SandboxSpec, SandboxStatus, Validate, decode,
-    encode, validate_identifier,
+    DirectoryCreateRequest, DirectoryCreateResult, ExecRequest, ExecResult, FileListRequest,
+    FileListing, FileReadRequest, FileReadResult, FileWriteRequest, FileWriteResult, Lease,
+    LeaseRenewRequest, PROTOCOL_MAJOR, PROTOCOL_MINOR, SandboxClaim, SandboxSpec, SandboxStatus,
+    Validate, decode, encode, validate_identifier,
 };
 
 pub use error::{ClientError, ClientErrorKind};
@@ -57,6 +57,10 @@ pub const LEASE_FENCED_MINOR: u16 = 6;
 /// The first minor that serves `renewLease`. A renewal answer negotiated
 /// below it is `IncompatibleVersion`.
 pub const RENEWAL_MINOR: u16 = 7;
+
+/// The first minor whose servers return a bounded `ExecResult` from
+/// `execSandbox` (HTTP 200) instead of fire-and-forget HTTP 202.
+pub const EXEC_RESULT_MINOR: u16 = 9;
 
 const IDEMPOTENCY_HEADER: &str = "idempotency-key";
 const FILE_WRITE_HEADER: &str = "tahiti-file-write";
@@ -205,21 +209,36 @@ impl Client {
         self.call(request, 0).await
     }
 
-    /// `execSandbox`: starts a command under `lease_id`. Execution is
-    /// unary: the server accepts it with no body and no output stream
-    /// (ADR-009).
+    /// `execSandbox`: executes a command under `lease_id`.
+    ///
+    /// On protocol 1.9+ servers, returns `Ok(Some(ExecResult))` with bounded
+    /// base64 `stdout`/`stderr` and exit status. On protocol 1.6–1.8 servers
+    /// returning HTTP 202 Accepted with an empty body, returns `Ok(None)`.
     ///
     /// # Errors
     ///
     /// Any [`ClientErrorKind`]; `InvalidRequest` means nothing was sent.
-    pub async fn exec(&self, lease_id: &str, request: &ExecRequest) -> Result<(), ClientError> {
+    pub async fn exec(
+        &self,
+        lease_id: &str,
+        request: &ExecRequest,
+    ) -> Result<Option<ExecResult>, ClientError> {
         let request = leased(lease_id, self.json_request("/v1/exec", request)?)?;
-        self.send(
-            request,
-            Expect::Empty(StatusCode::ACCEPTED, LEASE_FENCED_MINOR),
-        )
-        .await
-        .map(|_body| ())
+        let body = self
+            .send(
+                request,
+                Expect::ExecResultOrAccepted {
+                    min_minor: LEASE_FENCED_MINOR,
+                    result_minor: EXEC_RESULT_MINOR,
+                },
+            )
+            .await?;
+        if body.is_empty() {
+            return Ok(None);
+        }
+        decode(&body)
+            .map(Some)
+            .map_err(|_error| ClientError::of(ClientErrorKind::MalformedResponse))
     }
 
     /// `readFile`: reads one bounded byte range under `lease_id`.

@@ -19,8 +19,10 @@ pub(crate) const VERSION_HEADER: &str = "tahiti-protocol-version";
 pub(crate) enum Expect {
     /// The status and a JSON body.
     Json(StatusCode, u16),
-    /// The status and no body.
-    Empty(StatusCode, u16),
+    /// `execSandbox`: 200 OK with JSON `ExecResult` when negotiated minor >=
+    /// `result_minor`, or 202 Accepted with an empty body when negotiated minor
+    /// is in `min_minor..result_minor`.
+    ExecResultOrAccepted { min_minor: u16, result_minor: u16 },
 }
 
 /// Sends one request on its own connection and returns the checked success
@@ -81,10 +83,6 @@ async fn read_bounded(body: hyper::body::Incoming) -> Result<Bytes, ClientError>
 /// their stable error.
 fn accept(parts: &Parts, body: Bytes, expect: Expect) -> Result<Bytes, ClientError> {
     let malformed = || ClientError::of(ClientErrorKind::MalformedResponse);
-    let (status, json, min_minor) = match expect {
-        Expect::Json(status, min_minor) => (status, true, min_minor),
-        Expect::Empty(status, min_minor) => (status, false, min_minor),
-    };
     if parts.status == StatusCode::UPGRADE_REQUIRED {
         return Err(ClientError::of(ClientErrorKind::IncompatibleVersion));
     }
@@ -95,26 +93,44 @@ fn accept(parts: &Parts, body: Bytes, expect: Expect) -> Result<Bytes, ClientErr
         let envelope: ErrorEnvelope = decode(&body).map_err(|_error| malformed())?;
         return Err(ClientError::server(parts.status.as_u16(), envelope.code));
     }
-    if parts.status != status {
-        return Err(malformed());
+    match expect {
+        Expect::Json(status, min_minor) => {
+            if parts.status != status {
+                return Err(malformed());
+            }
+            let _minor = negotiated(&parts.headers, min_minor)?;
+            if !is_json(&parts.headers) {
+                return Err(malformed());
+            }
+            Ok(body)
+        }
+        Expect::ExecResultOrAccepted {
+            min_minor,
+            result_minor,
+        } => {
+            let minor = negotiated(&parts.headers, min_minor)?;
+            if parts.status == StatusCode::OK {
+                if minor < result_minor || !is_json(&parts.headers) || body.is_empty() {
+                    return Err(malformed());
+                }
+                Ok(body)
+            } else if parts.status == StatusCode::ACCEPTED {
+                if minor >= result_minor || !body.is_empty() {
+                    return Err(malformed());
+                }
+                Ok(body)
+            } else {
+                Err(malformed())
+            }
+        }
     }
-    negotiated(&parts.headers, min_minor)?;
-    let shaped = if json {
-        is_json(&parts.headers)
-    } else {
-        body.is_empty()
-    };
-    if !shaped {
-        return Err(malformed());
-    }
-    Ok(body)
 }
 
 /// The negotiated version must be this major and at most this minor: the
 /// server selects the lower of the two minors. Below `min_minor` the server
 /// lacks a guarantee the operation depends on, which is an incompatible
 /// version.
-fn negotiated(headers: &HeaderMap, min_minor: u16) -> Result<(), ClientError> {
+fn negotiated(headers: &HeaderMap, min_minor: u16) -> Result<u16, ClientError> {
     let malformed = || ClientError::of(ClientErrorKind::MalformedResponse);
     let value = headers
         .get(VERSION_HEADER)
@@ -137,7 +153,7 @@ fn negotiated(headers: &HeaderMap, min_minor: u16) -> Result<(), ClientError> {
     if minor < min_minor {
         return Err(ClientError::of(ClientErrorKind::IncompatibleVersion));
     }
-    Ok(())
+    Ok(minor)
 }
 
 fn is_json(headers: &HeaderMap) -> bool {
