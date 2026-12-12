@@ -24,6 +24,96 @@ agent sandbox.
 - `aws-lc-rs` / `aws-lc-sys` compiles C/assembly code. Standard Linux/macOS targets build with a C compiler and `cmake` (or prebuilt bindings where supported); cross-compilation, musl, and Windows targets require a compatible C/CMake toolchain (see [`aws-lc-rs` build requirements](https://aws.github.io/aws-lc-rs/requirements/index.html)).
 - `aws-lc-rs` and `aws-lc-sys` are covered by the permissive licenses (`Apache-2.0`, `ISC`, `MIT`, `BSD-3-Clause`) allowed in [`deny.toml`](deny.toml).
 
+## Usage
+
+Add `tahiti-client`, `tahiti-protocol`, `rustls-pki-types`, and `tokio` to your `Cargo.toml`, then construct a mutual-TLS `Client` with the Tahiti server CA certificate and your workload identity:
+
+```rust
+use std::time::Duration;
+
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
+use tahiti_client::{Client, ClientIdentity, IdempotencyKey};
+use tahiti_protocol::{
+    ExecRequest, ProtocolVersion, SandboxSpec, SandboxState,
+};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let root = CertificateDer::from_pem_file("/path/to/tahiti-ca.pem")?;
+    let chain = CertificateDer::pem_file_iter("/path/to/client.crt")?
+        .collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_file("/path/to/client.key")?;
+
+    let client = Client::new(
+        "https://tahiti.example.internal:8443",
+        &[root],
+        Some(ClientIdentity::new(chain, key)),
+    )?
+    .with_timeout(Duration::from_secs(60));
+
+    let key = IdempotencyKey::new("claim-demo-1")?;
+    let spec = SandboxSpec {
+        version: ProtocolVersion::current(),
+        sandbox_id: "demo-1".to_owned(),
+        image: "ghcr.io/petal-labs/tahiti-guest@sha256:...".to_owned(),
+        scopes: vec!["process.exec".to_owned()],
+    };
+
+    // Acquire the sandbox and replay with the same IdempotencyKey until Ready.
+    let mut claim = client.create_sandbox(&key, &spec).await?;
+    while claim.state == SandboxState::Pending {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        claim = client.create_sandbox(&key, &spec).await?;
+    }
+
+    // Run a command under the acquired lease (v1.9 returns bounded output).
+    let result = client
+        .exec(
+            &claim.lease_id,
+            &ExecRequest {
+                version: ProtocolVersion::current(),
+                sandbox_id: claim.sandbox_id.clone(),
+                argv: vec!["/bin/echo".to_owned(), "hello from tahiti".to_owned()],
+                cwd: None,
+                timeout_ms: 10_000,
+                scopes: vec!["process.exec".to_owned()],
+            },
+        )
+        .await?;
+    if let Some(exec) = result {
+        println!("{}", String::from_utf8_lossy(&exec.decoded_stdout()?));
+    }
+
+    // Always release the sandbox using the same IdempotencyKey.
+    client.release_sandbox(&key, &claim.sandbox_id).await?;
+    Ok(())
+}
+```
+
+For networks with legacy middleboxes that drop larger hybrid `X25519MLKEM768` `ClientHello` records, replace `Client::new(...)` with:
+
+```rust
+use tahiti_client::{Client, KeyExchangePolicy};
+
+let client = Client::new_with_key_exchange(
+    "https://tahiti.example.internal:8443",
+    &[root],
+    Some(ClientIdentity::new(chain, key)),
+    KeyExchangePolicy::Classical,
+)?;
+```
+
+A complete runnable example covering directory creation, SHA-256 file writes, reads, listings, command execution, lease renewal, and cleanup lives in [`crates/tahiti-client/examples/basic.rs`](crates/tahiti-client/examples/basic.rs):
+
+```sh
+TAHITI_URL=https://localhost:8443 \
+TAHITI_CA_CERT=/path/to/ca.pem \
+TAHITI_CLIENT_CERT=/path/to/client.crt \
+TAHITI_CLIENT_KEY=/path/to/client.key \
+TAHITI_IMAGE=ghcr.io/petal-labs/tahiti-guest@sha256:... \
+  cargo run -p tahiti-client --example basic
+```
+
 ## Verification
 
 ```sh
