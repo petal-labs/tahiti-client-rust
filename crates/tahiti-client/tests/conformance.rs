@@ -266,7 +266,7 @@ async fn an_untrusted_server_certificate_is_refused() {
 async fn dropping_a_call_cancels_the_request_on_the_wire() {
     let tls = Tls::bind(false).await;
     let client = Client::new(&tls.url(), std::slice::from_ref(&tls.root), None).expect("client");
-    let (seen, closed) = hang_once(tls).await;
+    let (seen, closed) = hang_once(tls);
     let call = tokio::spawn(async move { client.get_lease("lease_01").await });
     seen.await.expect("request reached the server");
     call.abort();
@@ -282,7 +282,7 @@ async fn a_call_past_its_deadline_fails_with_timeout() {
     let client = Client::new(&tls.url(), std::slice::from_ref(&tls.root), None)
         .expect("client")
         .with_timeout(Duration::from_millis(200));
-    let (_seen, closed) = hang_once(tls).await;
+    let (_seen, closed) = hang_once(tls);
     let error = client.get_lease("lease_01").await.expect_err("deadline");
     assert_eq!(error.kind(), ClientErrorKind::Timeout);
     tokio::time::timeout(Duration::from_secs(5), closed)

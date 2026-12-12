@@ -1,21 +1,23 @@
 //! Versioned HTTPS client for the public Tahiti protocol (ADR-009, ADR-038).
 //!
 //! Every call validates its request before sending, speaks HTTP/1.1 over
-//! TLS 1.3 with an optional mutual-TLS identity, and accepts only a response
-//! that matches the published contract. Tenant identity comes from that
-//! transport identity alone: no call takes a tenant, workspace, or principal.
-//! Calls are unary; dropping a call's future cancels it on the wire.
+//! TLS 1.3 (256-bit cipher suites, preferring hybrid `X25519MLKEM768` key
+//! exchange by default) with an optional mutual-TLS identity, and accepts only
+//! a response that matches the published contract. Tenant identity comes from
+//! that transport identity alone: no call takes a tenant, workspace, or
+//! principal. Calls are unary; dropping a call's future cancels it on the wire.
 
 mod endpoint;
 mod error;
 mod exchange;
+mod tls;
 
 use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, StatusCode, header::CONTENT_TYPE};
 use http_body_util::Full;
-use rustls::{RootCertStore, client::WebPkiServerVerifier};
+use rustls::{RootCertStore, client::WebPkiServerVerifier, crypto::CryptoProvider};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -27,6 +29,7 @@ use tahiti_protocol::{
 };
 
 pub use error::{ClientError, ClientErrorKind};
+pub use tls::{KeyExchangePolicy, crypto_provider};
 
 use crate::{
     endpoint::Endpoint,
@@ -123,6 +126,10 @@ impl Client {
     /// Creates a client for `base_url`, an `https://host[:port]` origin,
     /// trusting only `roots` and presenting `identity` when given.
     ///
+    /// Uses TLS 1.3 only with 256-bit cipher suites and prefers hybrid
+    /// post-quantum key exchange (`X25519MLKEM768`), falling back automatically
+    /// to classical groups against older servers.
+    ///
     /// # Errors
     ///
     /// Returns `InvalidRequest` for a non-HTTPS origin, an origin with
@@ -133,9 +140,51 @@ impl Client {
         roots: &[CertificateDer<'static>],
         identity: Option<ClientIdentity>,
     ) -> Result<Self, ClientError> {
+        Self::new_with_key_exchange(base_url, roots, identity, KeyExchangePolicy::Hybrid)
+    }
+
+    /// Creates a client for `base_url` with an explicit [`KeyExchangePolicy`].
+    ///
+    /// Pass [`KeyExchangePolicy::Classical`] only when operating behind a
+    /// middlebox that drops larger hybrid `X25519MLKEM768` `ClientHello`
+    /// records. TLS 1.3 and 256-bit cipher suites remain enforced either way.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidRequest` for a non-HTTPS origin, an origin with
+    /// credentials, a path, or a query, no usable root, or unusable key
+    /// material.
+    pub fn new_with_key_exchange(
+        base_url: &str,
+        roots: &[CertificateDer<'static>],
+        identity: Option<ClientIdentity>,
+        policy: KeyExchangePolicy,
+    ) -> Result<Self, ClientError> {
+        Self::new_with_provider(base_url, roots, identity, crypto_provider(policy))
+    }
+
+    /// Creates a client for `base_url` using a caller-supplied rustls
+    /// [`CryptoProvider`] for cryptographic agility.
+    ///
+    /// TLS 1.3, explicit server-root verification, optional mutual TLS, and
+    /// `http/1.1` ALPN remain enforced regardless of the supplied provider.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidRequest` for a non-HTTPS origin, an origin with
+    /// credentials, a path, or a query, no usable root, an unusable provider,
+    /// or unusable key material.
+    pub fn new_with_provider(
+        base_url: &str,
+        roots: &[CertificateDer<'static>],
+        identity: Option<ClientIdentity>,
+        provider: Arc<CryptoProvider>,
+    ) -> Result<Self, ClientError> {
         let invalid = |_error| ClientError::invalid_request();
         let endpoint = Endpoint::parse(base_url)?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        if provider.kx_groups.is_empty() {
+            return Err(ClientError::invalid_request());
+        }
         let mut store = RootCertStore::empty();
         for root in roots {
             store.add(root.clone()).map_err(invalid)?;

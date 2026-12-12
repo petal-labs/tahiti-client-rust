@@ -17,9 +17,12 @@ use rustls::{
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::Value;
-use tahiti_client::ClientIdentity;
+use tahiti_client::{ClientIdentity, KeyExchangePolicy, crypto_provider};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
+
+/// Explicit signature algorithm pinned for test certificates, matching `tahiti-tls`.
+pub static TEST_KEY_ALGORITHM: &rcgen::SignatureAlgorithm = &rcgen::PKCS_ECDSA_P384_SHA384;
 
 /// Every header a client may send. Anything else, and in particular any
 /// identity-bearing header, fails the exchange.
@@ -106,15 +109,18 @@ impl Tls {
     /// With `require_client_auth`, the handshake fails unless the client
     /// presents a certificate issued by this authority.
     pub async fn bind(require_client_auth: bool) -> Self {
+        let provider = crypto_provider(KeyExchangePolicy::Hybrid);
         let (root, authority) = authority();
-        let leaf_key = rcgen::KeyPair::generate().expect("key");
+        let leaf_key = rcgen::KeyPair::generate_for(TEST_KEY_ALGORITHM).expect("key");
         let leaf = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
             .expect("params")
             .signed_by(&leaf_key, &authority)
             .expect("leaf");
-        let builder = ServerConfig::builder();
+        let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3");
         let builder = if require_client_auth {
-            builder.with_client_cert_verifier(client_verifier(&root))
+            builder.with_client_cert_verifier(client_verifier(&root, provider))
         } else {
             builder.with_no_client_auth()
         };
@@ -142,7 +148,7 @@ impl Tls {
 
     /// A client certificate issued by this endpoint's authority.
     pub fn client_identity(&self) -> ClientIdentity {
-        let key = rcgen::KeyPair::generate().expect("key");
+        let key = rcgen::KeyPair::generate_for(TEST_KEY_ALGORITHM).expect("key");
         let certificate = rcgen::CertificateParams::new(vec!["petalflow.test".to_owned()])
             .expect("params")
             .signed_by(&key, &self.authority)
@@ -208,7 +214,7 @@ impl FakeServer {
 
 /// Accepts one TLS connection, reads the request head, never answers, and
 /// reports when the client closes the connection.
-pub async fn hang_once(
+pub fn hang_once(
     tls: Tls,
 ) -> (
     tokio::sync::oneshot::Receiver<()>,
@@ -239,7 +245,7 @@ fn authority() -> (
     CertificateDer<'static>,
     rcgen::Issuer<'static, rcgen::KeyPair>,
 ) {
-    let key = rcgen::KeyPair::generate().expect("key");
+    let key = rcgen::KeyPair::generate_for(TEST_KEY_ALGORITHM).expect("key");
     let mut params = rcgen::CertificateParams::default();
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     params.key_usages = vec![
@@ -250,10 +256,13 @@ fn authority() -> (
     (certificate.der().clone(), rcgen::Issuer::new(params, key))
 }
 
-fn client_verifier(root: &CertificateDer<'static>) -> Arc<dyn ClientCertVerifier> {
+fn client_verifier(
+    root: &CertificateDer<'static>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Arc<dyn ClientCertVerifier> {
     let mut roots = RootCertStore::empty();
     roots.add(root.clone()).expect("root");
-    WebPkiClientVerifier::builder(Arc::new(roots))
+    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
         .build()
         .expect("client verifier")
 }
