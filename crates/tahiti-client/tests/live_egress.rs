@@ -21,7 +21,10 @@ use std::{process::Command, sync::Arc, time::Duration};
 
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject as _};
 use serde_json::Value;
-use tahiti_client::{Client, ClientError, ClientErrorKind, ClientIdentity, IdempotencyKey};
+use tahiti_client::{
+    Client, ClientError, ClientErrorKind, ClientIdentity, IdempotencyKey, KeyExchangePolicy,
+    crypto_provider,
+};
 use tahiti_protocol::{
     DirectoryCreateRequest, ErrorCode, ExecRequest, FileListRequest, FileReadRequest,
     LeaseRenewRequest, MAX_READ_BYTES, ProtocolVersion, SandboxClaim, SandboxSpec, SandboxState,
@@ -334,14 +337,13 @@ async fn replay(address: &str, bundle: &Value, destination: &str) -> String {
         .collect::<Result<Vec<_>, _>>()
         .expect("egress certificate");
     let key = PrivateKeyDer::from_pem_slice(&pem("egress_private_key_pem")).expect("egress key");
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .expect("TLS 1.3")
-    .with_root_certificates(roots)
-    .with_client_auth_cert(chain, key)
-    .expect("client identity");
+    let config =
+        rustls::ClientConfig::builder_with_provider(crypto_provider(KeyExchangePolicy::Hybrid))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3")
+            .with_root_certificates(roots)
+            .with_client_auth_cert(chain, key)
+            .expect("client identity");
     let name = ServerName::try_from(PROXY_NAME).expect("proxy name");
     let attempt = async {
         let stream = tokio::net::TcpStream::connect(address)
